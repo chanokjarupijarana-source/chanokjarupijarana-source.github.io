@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Smart WH">
+<meta name="robots" content="noindex,nofollow">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<title>Smart WH</title>
+<style>
+  :root{color-scheme:dark}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#071426,#0d2c4b);font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Tahoma,sans-serif;color:#e8f0fa;padding:24px}
+  .card{width:min(420px,100%);background:#0f2540;border:1px solid #23466e;border-radius:20px;padding:28px 24px;box-shadow:0 24px 70px #0008}
+  h1{margin:0 0 4px;font-size:22px}
+  .sub{margin:0 0 20px;color:#9db4cf;font-size:14px}
+  label{display:block;font-size:14px;color:#9db4cf;margin-bottom:6px}
+  input{width:100%;font-size:18px;padding:12px 14px;border-radius:12px;border:1px solid #33597f;background:#0a1b30;color:#fff}
+  button{margin-top:14px;width:100%;font-size:17px;font-weight:600;padding:13px;border:0;border-radius:12px;background:#2f80ed;color:#fff}
+  button:disabled{opacity:.5}
+  .err{color:#ff8a8a;min-height:22px;margin-top:10px;font-size:14px}
+  .bar{height:8px;background:#0a1b30;border-radius:8px;overflow:hidden;margin-top:16px}
+  .bar i{display:block;height:100%;width:0;background:#2f80ed;transition:width .2s}
+  .msg{margin-top:10px;font-size:14px;color:#cfe0f3}
+  .foot{margin-top:18px;font-size:12px;color:#6f8aa8}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Smart WH</h1>
+  <p class="sub" id="sub">สำเนา Dashboard จาก Main1 · ดูอย่างเดียว</p>
+  <form id="f" hidden>
+    <label for="pw">รหัสดูข้อมูล (ใส่ครั้งแรกครั้งเดียว)</label>
+    <input id="pw" type="password" autocomplete="current-password" required>
+    <button id="go" type="submit">เปิดดู</button>
+    <div class="err" id="err"></div>
+  </form>
+  <div id="prog" hidden><div class="bar"><i id="pb"></i></div><div class="msg" id="pm">กำลังเตรียม…</div></div>
+  <div class="foot" id="foot"></div>
+</div>
+<script>
+'use strict';
+(() => {
+  const $ = id => document.getElementById(id);
+  const qs = new URLSearchParams(location.search);
+  const fmt = iso => { try { return new Date(iso).toLocaleString('th-TH', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }); } catch (e) { return iso; } };
+  function idb() { return new Promise((res, rej) => { const r = indexedDB.open('swh-iv', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv', { keyPath: 'id' }); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
+  async function kv(id, val) {
+    const d = await idb();
+    return new Promise((res, rej) => {
+      const t = d.transaction('kv', val === undefined ? 'readonly' : 'readwrite'), s = t.objectStore('kv');
+      const r = val === undefined ? s.get(id) : (val === null ? s.delete(id) : s.put(Object.assign({ id }, val)));
+      t.oncomplete = () => { d.close(); res(val === undefined ? (r.result || null) : true); }; t.onerror = () => { d.close(); rej(t.error); };
+    });
+  }
+  const u8 = b => Uint8Array.from(atob(b), c => c.charCodeAt(0));
+  const prog = (p, m) => { $('prog').hidden = false; $('pb').style.width = Math.round(p * 100) + '%'; if (m) $('pm').textContent = m; };
+  const fail = m => { $('prog').hidden = false; $('pm').innerHTML = '<span style="color:#ff8a8a">' + m + '</span>'; };
+
+  async function deriveKey(pw, snap) {
+    const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveKey']);
+    const salt = new Uint8Array(snap.salt.match(/../g).map(x => parseInt(x, 16)));
+    return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: snap.iter, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  }
+  async function decryptRecords(key, buf) {
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength), out = [];
+    let o = 0;
+    while (o < buf.length) {
+      const n = dv.getUint32(o); o += 4;
+      const iv = buf.subarray(o, o + 12); o += 12;
+      out.push(new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, buf.subarray(o, o + n)))); o += n;
+    }
+    return out;
+  }
+  async function checkKey(key, snap) {
+    try { const p = await decryptRecords(key, u8(snap.check)); return new TextDecoder().decode(p[0]) === 'SMARTWH-OK'; } catch (e) { return false; }
+  }
+  function askPassword(snap) {
+    return new Promise(resolve => {
+      $('f').hidden = false; $('prog').hidden = true; $('pw').focus();
+      $('f').onsubmit = async ev => {
+        ev.preventDefault(); $('err').textContent = ''; $('go').disabled = true; $('go').textContent = 'กำลังตรวจรหัส…';
+        try {
+          const key = await deriveKey($('pw').value, snap);
+          if (!await checkKey(key, snap)) { $('err').textContent = 'รหัสไม่ถูกต้อง'; return; }
+          await kv('key', { salt: snap.salt, iter: snap.iter, key });
+          $('f').hidden = true; resolve(key);
+        } finally { $('go').disabled = false; $('go').textContent = 'เปิดดู'; }
+      };
+    });
+  }
+  async function download(snap) {
+    const bufs = []; let got = 0;
+    for (const p of snap.parts) {
+      const r = await fetch('/' + p + '?v=' + snap.id, { cache: 'no-store' });
+      if (!r.ok) throw new Error('ดาวน์โหลดไม่สำเร็จ (HTTP ' + r.status + ') — GitHub อาจกำลังเผยแพร่ ลองใหม่ใน 1 นาที');
+      const rd = r.body.getReader();
+      for (;;) { const { done, value } = await rd.read(); if (done) break; bufs.push(value); got += value.length; prog(0.05 + 0.55 * Math.min(1, got / snap.size), 'กำลังดาวน์โหลดสำเนา… ' + (got / 1e6).toFixed(1) + ' / ' + (snap.size / 1e6).toFixed(1) + ' MB'); }
+    }
+    const all = new Uint8Array(got); let o = 0; for (const b of bufs) { all.set(b, o); o += b.length; }
+    return all;
+  }
+  async function gunzip(chunks) {
+    if (!('DecompressionStream' in window)) throw new Error('iOS เวอร์ชันนี้เก่าเกินไป — กรุณาอัปเดต iOS (ต้อง 16.4 ขึ้นไป)');
+    const ab = await new Response(new Blob(chunks).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+    return new Uint8Array(ab);
+  }
+  async function install(snap, key) {
+    const enc = await download(snap);
+    prog(0.62, 'กำลังถอดรหัส…');
+    const gz = await decryptRecords(key, enc);
+    prog(0.7, 'กำลังแตกไฟล์…');
+    const plain = await gunzip(gz);
+    if (new TextDecoder().decode(plain.subarray(0, 5)) !== 'SNAP1') throw new Error('ไฟล์สำเนาไม่ถูกต้อง');
+    const hl = new DataView(plain.buffer, plain.byteOffset).getUint32(5), base = 9 + hl;
+    const ix = JSON.parse(new TextDecoder().decode(plain.subarray(9, base)));
+    const cache = await caches.open('swh-snap-' + snap.id), es = ix.entries;
+    for (let i = 0; i < es.length; i += 40) {
+      await Promise.all(es.slice(i, i + 40).map((e, j) => cache.put('/__snapc/' + (i + j), new Response(plain.slice(base + e.o, base + e.o + e.n)))));
+      prog(0.72 + 0.26 * (i / es.length), 'กำลังติดตั้งสำเนา… ' + Math.min(es.length, i + 40) + ' / ' + es.length);
+    }
+    es.forEach(e => { delete e.o; delete e.n; });
+    await cache.put('/__snapc/index', new Response(JSON.stringify(ix), { headers: { 'Content-Type': 'application/json' } }));
+    await kv('current', { sid: snap.id, at: snap.at });
+    for (const k of await caches.keys()) if (k.startsWith('swh-snap-') && k !== 'swh-snap-' + snap.id) await caches.delete(k);
+    prog(1, 'เรียบร้อย');
+  }
+  function swReady() {
+    return navigator.serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' }).then(() => navigator.serviceWorker.ready);
+  }
+  const openApp = () => location.replace('/dashboard');
+
+  async function main() {
+    if (!('serviceWorker' in navigator) || !window.crypto || !crypto.subtle) return fail('เบราว์เซอร์นี้ไม่รองรับ — ใช้ Safari บน iPhone (iOS 16.4+)');
+    const reg = swReady();
+    const cur = await kv('current').catch(() => null);
+    let snap = null;
+    try { snap = await (await fetch('/snap.json?t=' + Date.now(), { cache: 'no-store' })).json(); } catch (e) { }
+    if (!snap) {
+      if (cur) { await reg; return openApp(); }                 // ไม่มีเน็ต → ใช้สำเนาเดิมในเครื่อง
+      fail('ยังไม่มีสำเนา (GitHub อาจกำลังเผยแพร่) หรือไม่มีอินเทอร์เน็ต — จะลองใหม่อัตโนมัติ…');
+      return setTimeout(() => location.reload(), 10000);
+    }
+    $('foot').textContent = 'สำเนาล่าสุดบน GitHub: ' + fmt(snap.at);
+    if (cur && cur.sid === snap.id && !qs.has('force')) { await reg; return openApp(); }
+    let k = await kv('key').catch(() => null), key = k && k.salt === snap.salt && k.iter === snap.iter ? k.key : null;
+    if (key && !await checkKey(key, snap)) key = null;
+    if (!key) key = await askPassword(snap);
+    prog(0.02, cur ? 'พบข้อมูลใหม่ ' + fmt(snap.at) + ' — กำลังโหลด…' : 'กำลังโหลดสำเนา…');
+    try {
+      await reg;
+      await install(snap, key);
+      const sw = navigator.serviceWorker.controller || (await navigator.serviceWorker.ready).active;
+      if (sw) await new Promise(r => { const ch = new MessageChannel(); ch.port1.onmessage = r; sw.postMessage({ type: 'reset' }, [ch.port2]); setTimeout(r, 1500); });
+      openApp();
+    } catch (e) {
+      fail((e && e.message) || String(e));
+      if (cur) { const b = document.createElement('button'); b.textContent = 'เปิดสำเนาเดิมในเครื่อง (' + fmt(cur.at) + ')'; b.onclick = openApp; $('prog').appendChild(b); }
+      const b2 = document.createElement('button'); b2.textContent = 'ลองอีกครั้ง'; b2.onclick = () => location.reload(); $('prog').appendChild(b2);
+    }
+  }
+  main();
+})();
+</script>
+</body>
+</html>
