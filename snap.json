@@ -1,0 +1,14 @@
+{
+ "v": 1,
+ "id": "20261225-120218-fd56c4",
+ "at": "2026-12-25T12:02:18+07:00",
+ "salt": "0cfc6b10191a6e21710b3b73e10cd4b7",
+ "iter": 310000,
+ "parts": [
+  "snap/20261225-120218-fd56c4.0"
+ ],
+ "size": 3664469,
+ "entries": 280,
+ "check": "AAAAGps/Yhvbhd3JBh5BSh6NoVhqhopgGhB7cXt/6U8SDfr/wP4rbmak",
+ "ver": "11.51"
+}
